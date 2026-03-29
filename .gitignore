@@ -1,5 +1,6 @@
 # ignore log
 wandb/*
 logs/*
+log/*
 __pycache__/
 *.py[cod]
