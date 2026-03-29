@@ -41,7 +41,7 @@ def write_dict_to_file(data_dict, filename):
 
 def init():
 
-    torch.compiler.reset()
+    # torch.compiler.reset()
     torch.cuda.empty_cache()
     torch.backends.cudnn.benchmark = True
     torch.set_float32_matmul_precision("high")

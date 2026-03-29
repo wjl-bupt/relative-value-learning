@@ -1,4 +1,5 @@
 import torch
+import numpy as np
 import tensordict
 
 def rollout(envs, policy, current_obs, current_done, T, device, avg_returns=[]):
@@ -15,20 +16,22 @@ def rollout(envs, policy, current_obs, current_done, T, device, avg_returns=[]):
         action, logprob, _ = policy(current_obs)
 
         # step 
-        next_obs_np, reward, done, info = envs.step(action.cpu().numpy())
+        # NOTE(junweiluo): we need to convert action to numpy array before passing to envs.step() because envs is a vectorized environment that expects numpy arrays as input.
+        # add a truncation variable
+        next_obs_np, reward, done, truncation, info = envs.step(action.cpu().numpy())
         
-        next_obs = torch.as_tensor(next_obs_np, dtype=torch.uint8)
-        reward = torch.as_tensor(reward, dtype=torch.float32)
-        dones = torch.as_tensor(done, dtype=torch.uint8)
+        next_obs = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
+        reward = torch.as_tensor(reward, dtype=torch.float32, device=device)
+        dones = torch.as_tensor(np.logical_or(done, truncation), dtype=torch.uint8, device=device)
 
         # check for finished episodes
         idx = dones
         if idx.any():
-            idx = idx & torch.as_tensor(info["lives"] == 0, device=dones.device, dtype=torch.bool)
+            idx = idx & torch.as_tensor(info['episode']['r'], device=dones.device, dtype=torch.bool)
             idx = idx.to(torch.bool)
             if idx.any():
-                r = torch.as_tensor(info["r"])
-                avg_returns.extend(r[idx])
+                r = torch.as_tensor(info['episode']['r'], device=dones.device,)
+                avg_returns.extend(r[idx].cpu().numpy().tolist())
                 #print(r[idx])
         
 

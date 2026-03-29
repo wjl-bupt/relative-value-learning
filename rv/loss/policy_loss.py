@@ -4,7 +4,7 @@ def policy_loss(agent, obs, actions, logprobs, normalize_advantages, advantages,
     
     # get log probabilities and entropy
     _, newlogprob, entropy = agent.get_action(obs, actions)
-    logratio = newlogprob - logprobs
+    logratio = (newlogprob - logprobs).sum(1)
     ratio = logratio.exp()
 
     with torch.no_grad():

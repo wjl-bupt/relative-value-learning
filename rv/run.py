@@ -12,6 +12,7 @@ import torch
 import torch.optim as optim
 import tqdm
 import wandb
+import gymnasium as gym
 from tensordict import from_module
 from tensordict.nn import CudaGraphModule
 from loss.update import *
@@ -37,6 +38,30 @@ torch.compiler.reset()
 torch.cuda.empty_cache()
 torch.backends.cudnn.benchmark = True
 torch.set_float32_matmul_precision("high")
+
+def make_envs(env_id):
+    def thunk():
+        # if self.all_args.capture_video and idx == 0:
+        # env = gym.make(self.all_args.env_id, render_mode="rgb_array")
+        # #     env = gym.wrappers.RecordVideo(env, f"videos/{self.run_name}")
+        # # else:
+        #     if self.all_args.env_id == "Pusher-v5":
+        #         custom_max_steps = 1000
+        #         env = gym.make(self.all_args.env_id, max_episode_steps = custom_max_steps)
+        #     else:
+        env = gym.make(env_id)
+        
+            # env = gym.wrappers.TimeLimit(env.env, max_episode_steps = custom_max_steps)
+        env = gym.wrappers.FlattenObservation(env)  # deal with dm_control's Dict observation space
+        env = gym.wrappers.RecordEpisodeStatistics(env)
+        env = gym.wrappers.ClipAction(env)
+        env = gym.wrappers.NormalizeObservation(env)
+        env = gym.wrappers.TransformObservation(env, lambda obs: np.clip(obs, -10, 10), observation_space = env.observation_space)
+        env = gym.wrappers.NormalizeReward(env, gamma=0.99)
+        env = gym.wrappers.TransformReward(env, lambda reward: np.clip(reward, -10, 10))
+        return env
+
+    return thunk
 
 def run():
 
@@ -76,36 +101,45 @@ def run():
 
 
     # ENVIRONMENT
-    if "SpaceInvaders" in args.environment:
-        envs = envpool.make(
-            args.environment,
-            env_type="gym",
-            num_envs=args.num_envs,
-            episodic_life=True,
-            reward_clip=True,
-            seed=args.seed,
-            frame_skip=3,
-            num_threads=args.num_envs,
+    # NOTE(junweiluo): no use envpool, we use gymnasium to run mujoco
+    # 
+    # if "SpaceInvaders" in args.environment:
+    #     envs = envpool.make(
+    #         args.environment,
+    #         env_type="gym",
+    #         num_envs=args.num_envs,
+    #         episodic_life=True,
+    #         reward_clip=True,
+    #         seed=args.seed,
+    #         frame_skip=3,
+    #         num_threads=args.num_envs,
 
-        )
-    else:
-        envs = envpool.make(
-            args.environment,
-            env_type="gym",
-            num_envs=args.num_envs,
-            episodic_life=True,
-            reward_clip=True,
-            seed=args.seed,
-            num_threads=args.num_envs,
-        )
+    #     )
+    # else:
+    #     envs = envpool.make(
+    #         args.environment,
+    #         env_type="gym",
+    #         num_envs=args.num_envs,
+    #         episodic_life=True,
+    #         reward_clip=True,
+    #         seed=args.seed,
+    #         num_threads=args.num_envs,
+    #     )
+    
+    envs = gym.vector.SyncVectorEnv(
+        [make_envs(args.environment) for _ in range(args.num_envs)]
+    )
+    
     envs.num_envs = args.num_envs
-    envs.single_action_space = envs.action_space
-    envs.single_observation_space = envs.observation_space
-    envs = RecordEpisodeStatistics(envs)
+    # envs.single_action_space = envs.action_space
+    # envs.single_observation_space = envs.observation_space
+    # envs = RecordEpisodeStatistics(envs)
 
     # AGENT
     agent = Agent(envs, args)
     agent_inference = Agent(envs, args)
+    agent = agent.to(device)
+    agent_inference = agent_inference.to(device)
     agent_inference_p = from_module(agent).data
     agent_inference_p.to_module(agent_inference)
 
@@ -156,13 +190,14 @@ def run():
 
     # CUDAGRAPHS
     policy = agent_inference.get_action
+    # NOTE(junweiluo): shut down compile mode.
     if args.cudagraphs:
-        policy = CudaGraphModule(policy, warmup=25)
+        # policy = CudaGraphModule(policy, warmup=25)
         update = CudaGraphModule(update, warmup=25)
         gae = torch.compile(gae_fast, fullgraph=False)
 
     # TRAIN LOOP
-    current_obs = torch.tensor(envs.reset()[0], device=device, dtype=torch.uint8)
+    current_obs = torch.tensor(envs.reset()[0], device=device, dtype=torch.float32)
     current_done = torch.zeros(args.num_envs, device=device, dtype=torch.uint8)
     avg_returns = deque(maxlen=100)
     global_step = 0
@@ -333,28 +368,36 @@ def run():
         # LOGGING
         pbar.set_description(f"Avg return: {np.array(avg_returns).mean():.2f}")
         ### WANDB LOGGING ###
-        if args.wandb and iteration % args.wandb_log_interval == 0:
-            
-            with torch.no_grad():
+        try:
+            if args.wandb and iteration % args.wandb_log_interval == 0:
                 
-                logs = {    
-                        "episode_return": np.array(avg_returns).mean(),
-                        "pg_loss": out["pg_loss"],
-                        "rv_loss": out["rv_loss"],
-                        "gn": out["gn"].mean(),
-                        "logprobs": data["logprobs"].mean(),
-                        "advantages": data["advantages"].mean(),
-                        "approx_kl": out["approx_kl"],
-                        "clipfrac": out["clipfrac"],
-                        "clipfrac_value": out["clipfrac_value"],
-                        "learning_rate": optimizer.param_groups[0]["lr"],
-                        "clip_coef": update_trainer.clip_coef
+                with torch.no_grad():
+                    logs = {    
+                            "train/pg_loss": out["pg_loss"],
+                            "train/rv_loss": out["rv_loss"],
+                            "train/gn": out["gn"].mean(),
+                            "train/logprobs": data["logprobs"].mean(),
+                            "advantage/advantage_mean": data["advantages"].mean(),
+                            "advantage/advantage_min": data["advantages"].min(),
+                            "advantage/advantage_max": data["advantages"].max(),
+                            "advantage/advantage_std": data["advantages"].std(),
+                            "train/approx_kl": out["approx_kl"],
+                            "train/clipfrac": out["clipfrac"],
+                            "train/clipfrac_value": out["clipfrac_value"],
+                            "train/learning_rate": optimizer.param_groups[0]["lr"],
+                            "train/clip_coef": update_trainer.clip_coef
 
-                    }
-   
-            wandb.log(
-                logs, step=global_step
-            )
+                        }
+                    
+                    if len(avg_returns) > 0:
+                        logs["rollout/ep_rew_mean"] = np.array(avg_returns).mean()
+                print(f"Wandb logging: {logs}")
+                wandb.log(
+                    logs, step=global_step
+                )
+        except:
+            print("Error logging to wandb", file=sys.stderr)
+            traceback.print_exc()
         
         # ENVIRONMENT
         global_step += data.numel()
@@ -368,29 +411,29 @@ def run():
 if __name__ == '__main__':
     global args
 
-    try:
-        arguments, wandb_sweep_config = init()
+    # try:
+    arguments, wandb_sweep_config = init()
+    args = copy.deepcopy(arguments)
+
+    if arguments.wandb_hyperparameter_search:
+        sweep_path = os.path.join(os.getcwd(), "sweep.data") 
+
+        if os.path.isfile(sweep_path):
+            sweep_id = read_dict_from_file(sweep_path)["sweep_id"]
+        else:
+            sweep_id = wandb.sweep(wandb_sweep_config, project=arguments.wandb_project_name)
+            write_dict_to_file({"sweep_id":sweep_id}, sweep_path)
+
+        wandb.agent(sweep_id, run, project=arguments.wandb_project_name, count=1)
         args = copy.deepcopy(arguments)
 
-        if arguments.wandb_hyperparameter_search:
-            sweep_path = os.path.join(os.getcwd(), "sweep.data") 
-
-            if os.path.isfile(sweep_path):
-                sweep_id = read_dict_from_file(sweep_path)["sweep_id"]
-            else:
-                sweep_id = wandb.sweep(wandb_sweep_config, project=arguments.wandb_project_name)
-                write_dict_to_file({"sweep_id":sweep_id}, sweep_path)
-
-            wandb.agent(sweep_id, run, project=arguments.wandb_project_name, count=1)
-            args = copy.deepcopy(arguments)
-
-        else:
-            run()
+    else:
+        run()
     
-    except Exception as e:
-        print(traceback.print_exc(), file=sys.stderr)
-        exit(1)
+    # except Exception as e:
+    #     print(traceback.print_exc(), file=sys.stderr)
+    #     exit(1)
 
-    finally:
-        wandb.finish()
+    # finally:
+    #     wandb.finish()
 

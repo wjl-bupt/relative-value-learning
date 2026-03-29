@@ -1,3 +1,5 @@
+import time
+
 import wandb
 
 ###############
@@ -111,9 +113,12 @@ wandb_x = WandbX()
 ####################
 def initialize_wandb(args):
     if args.wandb_hyperparameter_search and args.wandb:
-        wandb.init(project=args.wandb_project_name, entity=args.wandb_entity)
+        wandb.init(project=args.wandb_project_name)
     else:
-        wandb.init(project=args.wandb_project_name, entity=args.wandb_entity, 
-                   mode="disabled" if not args.wandb else "online", reinit=True)
+        wandb.init(project=args.wandb_project_name,
+                   mode="disabled" if not args.wandb else "online", reinit=True,
+                   group=f"RVLearning_{args.environment}",
+                   name=f"RVLearning_{args.environment}_seed{args.seed}_{int(time.time())}"
+                   )
     
     set_wandb_metrics()

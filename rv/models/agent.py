@@ -4,6 +4,7 @@ from models.policy import *
 from models.value_head import ValueHeadLinear, ValueHeadMLPSymmetric
 from models.value_encoder_impala import IMPALAValueEncoder, IMPALAValueEncoderLarge
 from models.value_encoder_ppo import PPOValueEncoder, PPOEncoder
+from models.policy_simba import SimBaEncoder, SimBaPolicyNetwork
 
 class Agent(nn.Module):
 
@@ -12,6 +13,8 @@ class Agent(nn.Module):
         self.args = args
 
         # SHARED NETWORK
+        # NOTE(junweiluo):
+        # no use in mujoco
         if args.shared_encoder:
 
             self.shared_encoder = PPOEncoder(
@@ -25,14 +28,12 @@ class Agent(nn.Module):
         # SEPARATE NETWORKS
         else:
             # policy
-            self.policy = PolicyNetwork(
+            self.policy = SimBaPolicyNetwork(
                 input_dim=envs.single_observation_space.shape[0],
-                number_of_actions=envs.single_action_space.n,
-                args=args
+                number_of_actions=envs.single_action_space.shape[0],
             )
 
             # RV Encoder
-
             if args.value_encoder == 'ppo_cnn':
                 
                 self.rv_encoder = PPOValueEncoder(
@@ -51,8 +52,16 @@ class Agent(nn.Module):
                     input_shape=envs.single_observation_space.shape,
                     args=args
                 )
+            elif args.value_encoder == 'simba':
+                self.rv_encoder = SimBaEncoder(
+                    input_dim=envs.single_observation_space.shape[0],
+                    block_num=2,
+                    hidden_dim=256,
+                    activation=nn.Tanh(),
+                )
 
         # RV Head
+        # args.value_encoding_dimension = 256
         if args.value_head == 'linear':
             self.rv_head = ValueHeadLinear(args=args)
         elif args.value_head == 'mlp_symmetric':
@@ -60,16 +69,17 @@ class Agent(nn.Module):
         else:
             raise ValueError(f"Unknown value head type: {args.value_head}")
         
-
+    
+    @torch.no_grad()
     def get_action(self, obs, action=None):
 
         if self.args.shared_encoder:
             x = self.shared_encoder(obs / 255.0)
             logits = self.policy(x)
         else:
-            logits = self.policy(obs / 255.0)
+            mu, log_std = self.policy(obs)
 
-        probs = torch.distributions.categorical.Categorical(logits=logits)
+        probs = torch.distributions.Normal(mu, log_std.exp())
         if action is None:
                 action = probs.sample()
 
@@ -78,7 +88,6 @@ class Agent(nn.Module):
     def get_rv(self, x_i, x_j):
 
         x = torch.cat((x_i, x_j), dim=0) 
-        x = x / 255.0
 
         # encode
         z = self.rv_encoder(x)
@@ -94,8 +103,6 @@ class Agent(nn.Module):
         """
         Encodes the observation using the RV encoder.
         """
-
-        obs = obs / 255.0
         return self.rv_encoder(obs)
     
     def encoding_to_rv(self, encoded_obs_i, encoded_obs_j):
